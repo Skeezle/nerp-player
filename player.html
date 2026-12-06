@@ -1,0 +1,284 @@
+<!doctype html>
+<!--
+  One TV's or radio's player, run in a browser of its own (media/client/players.lua makes one per playing prop near the player).
+  A TV's page is drawn over its screen, so what is on this page is the picture; a radio's is only heard.
+
+  Messages in (SendDuiMessage):
+    { action: 'load', res, key, seq, kind, src: 'youtube'|'file', media, start, paused, volume, title, label }
+    { action: 'sync', pos, paused, title, label }   seeks when more than DRIFT seconds out (not on a live stream)
+    { action: 'volume', volume }                    0-100
+  Posts out (https://<res>/media:dui): { key, seq, type: 'meta', title, duration, live } | { type: 'ended' } | { type: 'error' }
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Media player</title>
+<style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+    body { font-family: system-ui, sans-serif; color: #fff; }
+    #ytwrap, #ytwrap iframe, video { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+    video { object-fit: contain; }
+    [hidden] { display: none !important; }
+    .screen { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+              justify-content: center; gap: 3vh; text-align: center; padding: 6vh 8vw; box-sizing: border-box; }
+    /* What a TV shows while sound plays with no picture, in the New Era look: night ink lit gold from below. */
+    #audio { background: radial-gradient(ellipse at 50% 125%, #4a3609 0%, #15120a 45%, #07080a 75%, #030304 100%); }
+    #audio::before { content: 'NEW ERA'; position: absolute; top: 5vh; left: 0; right: 0; text-align: center;
+                     font: 700 3vh/1 'Arial Narrow', sans-serif; letter-spacing: .6em; text-indent: .6em; color: rgba(245, 197, 66, .55); }
+    #audio .label { font-size: 3.8vh; font-weight: 600; letter-spacing: .4em; text-indent: .4em; text-transform: uppercase; color: #f5c542; }
+    #audio .title { font-size: 7vh; font-weight: 700; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+                    white-space: nowrap; text-shadow: 0 .4vh 1.4vh rgba(0, 0, 0, .7); }
+    .bars { display: flex; align-items: flex-end; gap: 1.2vw; height: 26vh; }
+    .bars i { display: block; width: 2.6vw; background: linear-gradient(#fff3b0, #f5c542 40%, #8a6212); border-radius: .6vw .6vw 0 0;
+              box-shadow: 0 0 2vh rgba(245, 197, 66, .25); animation: eq 1s ease-in-out infinite alternate; height: 30%; }
+    .bars i:nth-child(2n) { animation-duration: .7s; } .bars i:nth-child(3n) { animation-duration: 1.3s; }
+    .paused .bars i { animation-play-state: paused; opacity: .5; }
+    @keyframes eq { 0% { height: 12%; } 100% { height: 100%; } }
+    #status { background: rgba(5, 6, 8, .85); font-size: 6vh; color: #ebf2ed; }
+    #status .icon { font-size: 16vh; line-height: 1; color: #f5c542; }
+    #banner { position: absolute; left: 4vw; right: 4vw; bottom: 5vh; padding: 2vh 3vw; border-radius: 1.2vh;
+              background: rgba(10, 11, 13, .82); box-shadow: inset 0 0 0 .15vh rgba(245, 197, 66, .35), inset .5vh 0 0 #f5c542;
+              font-size: 4.5vh; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+              transition: opacity .6s; }
+    #banner.gone { opacity: 0; }
+</style>
+</head>
+<body>
+<div id="ytwrap" hidden><div id="yt"></div></div>
+<video id="video" playsinline hidden></video>
+<div id="audio" class="screen" hidden>
+    <div class="label"></div>
+    <div class="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="title"></div>
+</div>
+<div id="status" class="screen" hidden><div class="icon"></div><div class="text"></div></div>
+<div id="banner" class="gone"></div>
+<script>
+(() => {
+    const DRIFT = 2.5;
+    const HLS_SRC = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js';
+    const $ = (s) => document.querySelector(s);
+    const ytBox = $('#ytwrap'), video = $('#video'), audio = $('#audio'), status = $('#status'), banner = $('#banner');
+
+    // What is loaded: { res, key, seq, kind, src, media, title, label }; and the latest word from the game.
+    let cur = null;
+    let want = { pos: 0, paused: false, volume: 50, at: performance.now() };
+    let yt = null, ytFirst = null, ytReady = false, ytQueued = null, hls = null, metaSent = false, bannerTimer = 0;
+
+    const wanted = () => want.paused ? want.pos : want.pos + (performance.now() - want.at) / 1000;
+
+    function post(type, extra) {
+        if (!cur) return;
+        fetch(`https://${cur.res}/media:dui`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key: cur.key, seq: cur.seq, type, ...extra }),
+        }).catch(() => {});
+    }
+
+    function setStatus(icon, text) {
+        status.querySelector('.icon').textContent = icon;
+        status.querySelector('.text').textContent = text;
+        status.hidden = false;
+    }
+
+    function flashBanner(text) {
+        if (!text) return;
+        banner.textContent = text;
+        banner.classList.remove('gone');
+        clearTimeout(bannerTimer);
+        bannerTimer = setTimeout(() => banner.classList.add('gone'), 6000);
+    }
+
+    function fileName(url) {
+        try {
+            const last = new URL(url).pathname.split('/').filter(Boolean).pop() || '';
+            return decodeURIComponent(last).replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ').trim();
+        } catch { return ''; }
+    }
+
+    function sendMeta(title, duration) {
+        if (metaSent) return;
+        metaSent = true;
+        const live = !isFinite(duration) || duration <= 0;
+        post('meta', { title: title || '', duration: live ? 0 : duration, live });
+    }
+
+    function paintAudio() {
+        audio.querySelector('.label').textContent = cur.label || (cur.kind === 'radio' ? 'Radio' : 'Now playing');
+        audio.querySelector('.title').textContent = cur.title || fileName(cur.media) || '';
+        audio.classList.toggle('paused', want.paused);
+    }
+
+    function paintPaused() {
+        if (want.paused) setStatus('❚❚', cur.title || 'Paused');
+        else status.hidden = true;
+        audio.classList.toggle('paused', want.paused);
+    }
+
+    // ---------------------------------------------------------------- YouTube
+
+    function ytLoad() {
+        if (!window.YT || !YT.Player) {
+            if (!document.querySelector('script[data-yt]')) {
+                const s = document.createElement('script');
+                s.src = 'https://www.youtube.com/iframe_api';
+                s.dataset.yt = '1';
+                s.onerror = () => post('error');
+                document.head.append(s);
+            }
+            ytQueued = true;
+            return;
+        }
+        if (!yt) {
+            ytFirst = cur.media;
+            yt = new YT.Player('yt', {
+                width: '100%', height: '100%',
+                videoId: cur.media,
+                playerVars: { autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, rel: 0,
+                              modestbranding: 1, playsinline: 1, start: Math.floor(wanted()),
+                              origin: location.origin, widget_referrer: location.href },
+                events: {
+                    onReady: () => {
+                        ytReady = true;
+                        if (!cur || cur.src !== 'youtube') return;
+                        if (cur.media !== ytFirst) yt.loadVideoById({ videoId: cur.media, startSeconds: Math.floor(wanted()) });
+                        ytApply(true);
+                    },
+                    onStateChange: (e) => {
+                        if (!cur || cur.src !== 'youtube') return;
+                        if (e.data === YT.PlayerState.PLAYING) {
+                            status.hidden = true;
+                            const d = yt.getVideoData ? yt.getVideoData() : {};
+                            const live = d && d.isLive;
+                            sendMeta(d && d.title, live ? 0 : yt.getDuration());
+                            if (!cur.title && d && d.title) flashBanner(d.title);
+                        } else if (e.data === YT.PlayerState.ENDED) {
+                            post('ended');
+                        }
+                    },
+                    onError: () => { setStatus('⚠', 'This video cannot be played here'); post('error'); },
+                },
+            });
+            ytBox.hidden = false;
+            return;
+        }
+        if (ytReady) {
+            yt.loadVideoById({ videoId: cur.media, startSeconds: Math.floor(wanted()) });
+            ytApply(true);
+        }
+    }
+    window.onYouTubeIframeAPIReady = () => { if (ytQueued && cur && cur.src === 'youtube') { ytQueued = false; ytLoad(); } };
+
+    function ytApply(seek) {
+        if (!yt || !ytReady || cur.src !== 'youtube') return;
+        yt.unMute();
+        yt.setVolume(want.volume);
+        const live = yt.getDuration && yt.getDuration() === 0;
+        if (!live && (seek || Math.abs(yt.getCurrentTime() - wanted()) > DRIFT)) yt.seekTo(wanted(), true);
+        if (want.paused) yt.pauseVideo(); else yt.playVideo();
+        paintPaused();
+    }
+
+    // ---------------------------------------------------------------- files and streams
+
+    function fileLoad() {
+        if (hls) { hls.destroy(); hls = null; }
+        video.hidden = false;
+        const url = cur.media;
+        const start = () => {
+            video.volume = want.volume / 100;
+            if (isFinite(video.duration) && video.duration > 0) video.currentTime = Math.min(wanted(), video.duration - 0.5);
+            if (!want.paused) video.play().catch(() => {});
+        };
+        video.onloadedmetadata = () => {
+            start();
+            const hasPicture = video.videoWidth > 0;
+            audio.hidden = hasPicture;
+            if (!hasPicture) paintAudio();
+            sendMeta(fileName(url), video.duration);
+            if (hasPicture && !cur.title) flashBanner(fileName(url));
+        };
+        video.onended = () => post('ended');
+        video.onerror = () => { setStatus('⚠', 'This link cannot be played'); post('error'); };
+        // .m3u8, or an .m3u the server found to be HLS (a plain .m3u playlist never reaches here: the server opens it)
+        if (/\.m3u8?(\?|#|$)/i.test(url) && !video.canPlayType('application/vnd.apple.mpegurl')) {
+            const go = () => {
+                if (!window.Hls || !Hls.isSupported()) { post('error'); return; }
+                hls = new Hls();
+                hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { setStatus('⚠', 'This stream cannot be played'); post('error'); } });
+                hls.loadSource(url);
+                hls.attachMedia(video);
+            };
+            if (window.Hls) go();
+            else {
+                const s = document.createElement('script');
+                s.src = HLS_SRC;
+                s.onload = go;
+                s.onerror = () => post('error');
+                document.head.append(s);
+            }
+        } else {
+            video.src = url;
+            video.load();
+        }
+        audio.hidden = false;   // until the file says it has a picture
+        paintAudio();
+    }
+
+    function fileApply(seek) {
+        if (!cur || cur.src !== 'file') return;
+        video.volume = Math.max(0, Math.min(1, want.volume / 100));
+        const live = !isFinite(video.duration);
+        if (!live && video.readyState >= 1 && (seek || Math.abs(video.currentTime - wanted()) > DRIFT)) {
+            video.currentTime = Math.min(wanted(), Math.max(0, video.duration - 0.5));
+        }
+        if (want.paused) video.pause(); else video.play().catch(() => {});
+        paintPaused();
+    }
+
+    // ---------------------------------------------------------------- messages from the game
+
+    function stopAll() {
+        if (yt && ytReady) yt.stopVideo();
+        if (hls) { hls.destroy(); hls = null; }
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+    }
+
+    window.addEventListener('message', (e) => {
+        let m = e.data;
+        if (typeof m === 'string') { try { m = JSON.parse(m); } catch { return; } }
+        if (!m || typeof m !== 'object') return;
+
+        if (m.action === 'load') {
+            stopAll();
+            cur = { res: m.res, key: m.key, seq: m.seq, kind: m.kind, src: m.src, media: m.media, title: m.title, label: m.label };
+            want = { pos: Number(m.start) || 0, paused: !!m.paused, volume: Number(m.volume) || 0, at: performance.now() };
+            metaSent = false;
+            for (const el of [ytBox, video, audio]) el.hidden = true;
+            setStatus('…', 'Loading');
+            if (cur.src === 'youtube') { ytBox.hidden = false; ytLoad(); }
+            else { status.hidden = true; fileLoad(); }
+            if (cur.title || cur.label) flashBanner(cur.label ? `${cur.label}` : cur.title);
+            return;
+        }
+        if (!cur) return;
+        if (m.action === 'sync') {
+            want.pos = Number(m.pos) || 0;
+            want.paused = !!m.paused;
+            want.at = performance.now();
+            if (m.title && m.title !== cur.title) { cur.title = m.title; if (!audio.hidden) paintAudio(); }
+            if (m.label !== undefined) cur.label = m.label;
+            if (cur.src === 'youtube') ytApply(false); else fileApply(false);
+        } else if (m.action === 'volume') {
+            want.volume = Math.max(0, Math.min(100, Number(m.volume) || 0));
+            if (cur.src === 'youtube') { if (yt && ytReady) { yt.unMute(); yt.setVolume(want.volume); } }
+            else video.volume = want.volume / 100;
+        }
+    });
+})();
+</script>
+</body>
+</html>
